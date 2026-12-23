@@ -220,7 +220,17 @@ cp -a debian "$work/src/debian"
 # Next ~ppaN for this series: read what the registry already has rather than
 # guessing, so a rebuild of an unchanged upstream does not collide.
 echo "=== decide the revision ==="
-published="$( { curl -fsS "$REGISTRY/dists/$series/main/binary-amd64/Packages" 2>/dev/null || true; } |
+# BOTH INDICES, not just binary-amd64. Debian splits the Packages file by
+# architecture, and everything these two repositories build is
+# Architecture: all, so an amd64-only read sees NONE of its own earlier
+# publishes, computes ppa1 every time, and the upload answers 409 "already
+# present" -- which this script treats as success. A second revision could
+# never have been published, and nothing would have said so. Measured
+# 2026-12-23 against resolute: binary-amd64/Packages is 214101 bytes and
+# names neither package; binary-all/Packages is 124434 bytes and names both.
+published="$( { for arch in all amd64; do
+    curl -fsS "$REGISTRY/dists/$series/main/binary-$arch/Packages" 2>/dev/null || true
+  done; } |
   awk -v p="$UPSTREAM_SOURCE" '/^Package: /{pkg=$2} /^Version: /{if (pkg==p) print $2}' |
   grep -F "${upstream_version}~ubuntu${release}~ppa" || true )"
 n=1
