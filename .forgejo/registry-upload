@@ -414,11 +414,34 @@ printf '%s\n' "$page" | grep -q '^\.TH' || {
 echo "  it carries a title macro" >&2
 
 # THE MODULE, not just the command. dh-nodejs installs both, and the sibling
-# node-marked's build depends on this one as a LIBRARY -- marked.use(markedMan)
+# node-marked's build consumes this one as a LIBRARY -- marked.use(markedMan)
 # -- not through /usr/bin. A package whose bin link works and whose module
 # does not resolve would break that build and pass everything above.
+#
+# THE SNIPPET IS DEBIAN'S OWN debian/nodejs/test, run against the INSTALLED
+# files rather than the build tree. That is the whole reason this exists
+# twice: the build already ran it, but it ran inside a tree where
+# dh-sequence-nodejs had built a node_modules link farm from
+# debian/nodejs/extlinks. After installation there is no farm, and Debian
+# puts modules in /usr/share/nodejs, which is on no resolution path node
+# uses -- NODE_PATH does not apply to ESM at all. Run bare, node answers
+#
+#   Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'marked'
+#   Did you mean to import "file:///usr/share/nodejs/marked/lib/marked.esm.js"?
+#
+# which is node's resolution rules talking, not a fault in the package, and
+# it failed this build once already. So build the same farm the packaging
+# builds, two symlinks, and run from there.
 echo "=== sanity: the module loads under the container's node ===" >&2
-node_smoke="$(nodejs --input-type=module -e \
+farm="$(mktemp -d)"
+mkdir -p "$farm/node_modules"
+for mod in marked marked-man; do
+  [ -d "/usr/share/nodejs/$mod" ] || {
+    echo "FATAL: /usr/share/nodejs/$mod is missing after install." >&2
+    exit 1; }
+  ln -s "/usr/share/nodejs/$mod" "$farm/node_modules/$mod"
+done
+node_smoke="$(cd "$farm" && nodejs --input-type=module -e \
   "import { marked } from 'marked';
    import markedMan from 'marked-man';
    marked.use(markedMan);
@@ -430,7 +453,7 @@ case "${import_failed:-}${node_smoke}" in
     echo "FATAL: marked-man does not load as a module:" >&2
     echo "$node_smoke" >&2
     exit 1 ;;
-  *".TH"*) echo "  marked.use(markedMan) renders roff" >&2 ;;
+  *".TH"*) echo "  marked.use(markedMan) renders roff from /usr/share/nodejs" >&2 ;;
   *)
     echo "FATAL: the module loaded but rendered no roff:" >&2
     echo "$node_smoke" >&2

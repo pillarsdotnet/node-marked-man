@@ -88,7 +88,11 @@ can build, install and still be useless:
 - `marked.use(markedMan)` renders `roff` under the container's `node`. The
   sibling's build uses this as a **library**, not through `/usr/bin`, so a
   working `bin` link and a module that won't resolve would pass everything
-  above and break the sibling.
+  above and break the sibling. The check builds a two-symlink `node_modules`
+  first, because Debian installs modules under `/usr/share/nodejs`, which is
+  on no path `node` resolves from — `NODE_PATH` doesn't apply to modules at
+  all. The packaging builds the same farm at build time from
+  `debian/nodejs/extlinks`; this rebuilds it against the installed files.
 
 ## Installing
 
