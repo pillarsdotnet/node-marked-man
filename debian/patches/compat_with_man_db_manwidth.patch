@@ -1,0 +1,17 @@
+Description: compatibility with man-db / groff layout changes
+ - man-db 2.12.1 odd and unilateral manwidth behavior change → MANWIDTH 79
+ - groff 1.24 reduces default indentation from 7n to 5n → force MANROFFOPT
+Forwarded: not-needed
+Author: Jérémy Lal <kapouer@melix.org>
+--- a/test/compare.js
++++ b/test/compare.js
+@@ -30,7 +30,8 @@
+ 		env: {
+ 			LC_ALL: "C.UTF-8",
+ 			MAN_KEEP_FORMATTING: '1',
+-			MANWIDTH: "80"
++			MANWIDTH: "80",
++			MANROFFOPT: "-rIN=7n -rSN=3n"
+ 		}
+ 	});
+ 	if (stderr) console.error(manPath, '\n', stderr);

@@ -1,0 +1,47 @@
+Description: drop read-pkg-up dependency
+ read-package-up (formerly read-pkg-up) is now ESM-only, which prevents
+ the CommonJS bundle generated for Debian from using it. Since the only
+ usage was finding the nearest package.json to extract a version field,
+ replace it with a small native helper.
+Author: Xavier Guimard <yadd@debian.org>
+Forwarded: not-needed
+Last-Update: 2026-04-24
+--- a/src/index.js
++++ b/src/index.js
+@@ -1,10 +1,23 @@
+ import { Parser } from 'marked';
+-import { readPackageUpSync } from 'read-package-up';
++import { readFileSync, statSync } from 'fs';
+ import Path from 'path';
+ import * as renderer from './renderer.js';
+ import * as tokenizer from './tokenizer.js';
+ import extensions from './extensions.js';
+ 
++function findPackageJsonSync(cwd) {
++	let dir = Path.resolve(cwd);
++	while (true) {
++		const candidate = Path.join(dir, 'package.json');
++		try {
++			if (statSync(candidate).isFile()) return candidate;
++		} catch {}
++		const parent = Path.dirname(dir);
++		if (parent === dir) return null;
++		dir = parent;
++	}
++}
++
+ // https://github.com/markedjs/marked/issues/2639
+ const defaultParse = Parser.prototype.parse;
+ Parser.prototype.parse = function (tokens, arg) {
+@@ -44,8 +57,9 @@
+ 		if (this.userDefinedVersion) {
+ 			return this.userDefinedVersion;
+ 		} else if (this.fileArg) {
+-			const pkg = readPackageUpSync(Path.dirname(this.fileArg));
+-			return pkg ? pkg.packageJson.version : null;
++			const path = findPackageJsonSync(Path.dirname(this.fileArg));
++			if (!path) return null;
++			return JSON.parse(readFileSync(path, 'utf8')).version || null;
+ 		} else {
+ 			return null;
+ 		}

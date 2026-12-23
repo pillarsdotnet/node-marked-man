@@ -1,0 +1,4 @@
+build-commonjs-files.patch
+compat_with_man_db_manwidth.patch
+read-package-up-12.patch
+port-renderer-to-marked-token-api.patch

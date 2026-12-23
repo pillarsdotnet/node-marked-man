@@ -1,0 +1,86 @@
+# Copyright (c) 2026 Robert August Vincent II <pillarsdotnet@gmail.com>
+# Co-author: Claude Code.
+# Run the repository's own pre-commit hooks on every push and pull request,
+# so CI and local pre-commit run the exact same checks from the single
+# .pre-commit-config.yaml and cannot drift apart. Adapted from timesheet's
+# .github/workflows/linter.yaml, now that development happens on Forgejo.
+# (The commit-msg commitlint hook, where a repository has one, is not run
+# here: "pre-commit run --all-files" does not invoke commit-msg hooks.)
+name: Lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  # Called by registry.yml, so publishing waits on a green lint rather
+  # than racing it. One definition, used by both.
+  workflow_call:
+
+jobs:
+  lint:
+    # The image behind ubuntu-latest carries python3, pip and node, which is
+    # everything pre-commit needs to build its hook environments; the hooks
+    # themselves (vale, yamllint, prettier, markdownlint) are
+    # installed by pre-commit into those environments.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pre-commit
+        run: |
+          sudo apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive sudo apt-get install -y -qq --no-install-recommends \
+            pre-commit
+      - name: Cache pre-commit environments
+        # Keyed on the config so a hook version bump invalidates the cache.
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ hashFiles('.pre-commit-config.yaml') }}
+      - name: Run pre-commit hooks
+        run: pre-commit run --all-files --show-diff-on-failure
+
+      - name: Lint the commit messages
+        # The other half of .pre-commit-config.yaml. "pre-commit run
+        # --all-files" runs the pre-commit stage alone, so the commitlint
+        # hook that rejects a non-conventional message locally never ran
+        # here, and a clone where nobody typed "pre-commit install" could
+        # push whatever it liked.
+        #
+        # THE MESSAGE HAS TO GO IN .git/COMMIT_EDITMSG. The hook's entry is
+        # "commitlint --edit" with pass_filenames false, so it reads that
+        # path and ignores --commit-msg-filename. Write the message anywhere
+        # else and every commit "passes" while nothing is checked at all.
+        #
+        # Only this account's own commits, because only those ever met the
+        # local hook. Nothing replays other people's commits onto main here,
+        # but the filter costs nothing and keeps this file identical to the
+        # repositories where something does.
+        env:
+          BEFORE: ${{ github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -eu
+          if [ -n "${BASE:-}" ] &&
+            git cat-file -e "$BASE^{commit}" 2>/dev/null
+          then
+            range="$BASE..HEAD"
+          elif [ -n "${BEFORE:-}" ] &&
+            git cat-file -e "$BEFORE^{commit}" 2>/dev/null
+          then
+            range="$BEFORE..HEAD"
+          else
+            echo "this event carries no commit range - nothing to check"
+            exit 0
+          fi
+          rc=0
+          for sha in $(git rev-list --no-merges \
+            --author=pillarsdotnet@gmail.com "$range")
+          do
+            echo "==> $(git show -s --format='%h %s' "$sha")"
+            msg=$(git show -s --format=%B "$sha")
+            printf '%s\n' "$msg" > .git/COMMIT_EDITMSG
+            pre-commit run --hook-stage commit-msg \
+              --commit-msg-filename .git/COMMIT_EDITMSG || rc=1
+          done
+          exit "$rc"

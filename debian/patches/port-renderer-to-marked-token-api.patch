@@ -1,0 +1,236 @@
+Description: port renderer to the marked >= 5 token API
+ Since marked 5 the renderer methods receive a single token object instead of
+ the already-rendered positional arguments, and marked 18 dropped the legacy
+ positional compatibility layer entirely. Rewrite the roff renderer to take
+ tokens and render their children through this.parser (parse for block content,
+ parseInline for inline content).
+Author: Xavier Guimard <yadd@debian.org>
+Forwarded: https://github.com/markedjs/marked-man/issues
+Last-Update: 2026-06-21
+---
+--- a/src/renderer.js
++++ b/src/renderer.js
+@@ -1,19 +1,24 @@
+ import { htmlEsc, manEsc, parseHeader } from './utils.js';
+ 
+-export function code(code, infostring, escaped) {
++// Since marked 5 the renderer methods receive a single token object instead of
++// the already-rendered positional arguments. Child tokens are rendered through
++// this.parser (parse for block content, parseInline for inline content).
++
++export function code({ text }) {
+ 	this.jumps = true;
+ 	return [
+ 		'.RS 2',
+ 		'.nf',
+-		manEsc(code),
++		manEsc(text.replace(/\n+$/, '')),
+ 		'.fi',
+ 		'.RE',
+ 		''
+ 	].join('\n');
+ }
+ 
+-export function blockquote(quote) {
++export function blockquote({ tokens }) {
+ 	this.jumps = true;
++	const quote = this.parser.parse(tokens);
+ 	return [
+ 		'.TS',
+ 		'tab(|) nowarn;',
+@@ -26,18 +31,19 @@
+ 	].join('\n');
+ }
+ 
+-export function html(html) {
+-	return htmlEsc(html);
++export function html({ text }) {
++	return htmlEsc(text);
+ }
+ 
+ 
+-export function heading(text, level, raw, slugger) {
++export function heading({ tokens, depth, text: raw }) {
+ 	this.jumps = true;
+ 	let macro;
+-	if (level == 1) {
++	let text = this.parser.parseInline(tokens);
++	if (depth == 1) {
+ 		macro = 'TH';
+ 		text = parseHeader(raw || "", this.options);
+-	} else if (level == 2) {
++	} else if (depth == 2) {
+ 		macro = 'SH';
+ 	} else {
+ 		macro = 'SS';
+@@ -54,7 +60,11 @@
+ 	return '.HR\n';
+ }
+ 
+-export function list(body) {
++export function list(token) {
++	let body = '';
++	for (const item of token.items) {
++		body += this.listitem(item);
++	}
+ 	return [
+ 		'\n.RS 1',
+ 		body,
+@@ -62,7 +72,8 @@
+ 		''
+ 	].join('\n');
+ }
+-export function listitem(text) {
++export function listitem(item) {
++	const text = this.parser.parse(item.tokens, !!item.loose);
+ 	// first ^.P
+ 	return [
+ 		`.IP \\(bu 2`,
+@@ -71,12 +82,13 @@
+ 	].join('\n');
+ }
+ 
+-export function checkbox(checked) {
++export function checkbox() {
+ 
+ }
+ 
+-export function paragraph(text) {
++export function paragraph({ tokens }) {
+ 	this.jumps = true;
++	const text = this.parser.parseInline(tokens);
+ 	const ret = [
+ 		'.P',
+ 		text.trim()
+@@ -85,7 +97,20 @@
+ 	return ret.join('\n');
+ }
+ 
+-export function table(header, body) {
++export function table(token) {
++	let cell = '';
++	for (const c of token.header) {
++		cell += this.tablecell(c);
++	}
++	const header = this.tablerow({ text: cell });
++	let body = '';
++	for (const row of token.rows) {
++		cell = '';
++		for (const c of row) {
++			cell += this.tablecell(c);
++		}
++		body += this.tablerow({ text: cell });
++	}
+ 	this.jumps = false;
+ 	const { tableCols } = this;
+ 	delete this.tableCols;
+@@ -101,15 +126,16 @@
+ 	].join('\n');
+ }
+ 
+-export function tablerow(content) {
++export function tablerow({ text }) {
+ 	if (this.tableCols) this.tableCols.done = true;
+-	return dropLastCellSep(content) + '\n_\n';
++	return dropLastCellSep(text) + '\n_\n';
+ }
+ 
+-export function tablecell(content, flags) {
++export function tablecell(token) {
++	const content = this.parser.parseInline(token.tokens);
+ 	if (!this.tableCols) this.tableCols = [];
+ 	if (!this.tableCols.done) {
+-		this.tableCols.push(getCellAlign(flags.align));
++		this.tableCols.push(getCellAlign(token.align));
+ 	}
+ 	return ['T{', content, 'T}|'].join('\n');
+ }
+@@ -130,24 +156,31 @@
+ 	}
+ }
+ 
+-export function strong(text) {
++export function strong({ tokens }) {
+ 	this.jumps = false;
+ 	return '\\fB'
+-		+ text
++		+ this.parser.parseInline(tokens)
+ 		+ '\\fR';
+ }
+ 
+-export function em(text) {
++export function em({ tokens }) {
+ 	this.jumps = false;
+ 	return '\\fI'
+-		+ text
++		+ this.parser.parseInline(tokens)
+ 		+ '\\fR';
+ }
+ 
+-export function codespan(code) {
++export function codespan({ text }) {
+ 	this.jumps = false;
++	// Since marked 5 the codespan token carries the raw text instead of the
++	// HTML-escaped string the old renderer received, so escape it here to keep
++	// HTML entities (e.g. &lt;, &amp;) literal in the man page.
++	const escaped = text
++		.replace(/&/g, '&amp;')
++		.replace(/</g, '&lt;')
++		.replace(/>/g, '&gt;');
+ 	return '\\fB'
+-		+ htmlEsc(code, true)
++		+ htmlEsc(escaped, true)
+ 		+ '\\fP';
+ }
+ 
+@@ -156,13 +189,13 @@
+ 	return '\n.br\n';
+ }
+ 
+-export function del(text) {
++export function del({ tokens }) {
+ 	return "-"
+-		+ text
++		+ this.parser.parseInline(tokens)
+ 		+ "-";
+ }
+ 
+-export function image(href, title, text) {
++export function image({ href, text }) {
+ 	if (href == text) {
+ 		return '\\fI'
+ 			+ href
+@@ -174,7 +207,11 @@
+ 	}
+ }
+ 
+-export function text(text) {
++export function text(token) {
++	if (token.tokens) {
++		return this.parser.parseInline(token.tokens);
++	}
++	let text = token.text;
+ 	if (this.jumps) {
+ 		text = text.trimStart();
+ 		this.jumps = false;
+--- a/src/index.js
++++ b/src/index.js
+@@ -23,7 +23,7 @@
+ Parser.prototype.parse = function (tokens, arg) {
+ 	if (!this.markedManCheck) {
+ 		this.markedManCheck = true;
+-		const [{ type, depth }, sec] = tokens;
++		const { type, depth } = tokens[0] || {};
+ 		if (type != "heading" || depth != 1) {
+ 			tokens.unshift({
+ 				type: 'heading',
+@@ -31,6 +31,9 @@
+ 				tokens: []
+ 			});
+ 		}
++		// Since marked 5 the lexer emits "space" tokens between blocks, so the
++		// second heading is no longer necessarily at index 1.
++		const sec = tokens.slice(1).find(t => t.type != "space");
+ 		this.options.disableLevel2Name = sec && sec.type == "heading" && sec.depth == 2 && sec.text && sec.text.toUpperCase() == "NAME";
+ 	}
+ 	return defaultParse.call(this, tokens, arg);

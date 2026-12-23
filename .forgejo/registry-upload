@@ -1,0 +1,416 @@
+#!/bin/bash
+# Copyright (c) 2026 Robert August Vincent II <pillarsdotnet@gmail.com>
+# Co-author: Claude Code.
+#
+# Rebuild an upstream Debian/Ubuntu source package for one Ubuntu series and
+# upload the resulting binaries to the Forgejo Debian registry.
+#
+# This is the other half of the node-marked backport next door: that package
+# Breaks node-marked-man (<< 2.1.1-2~) and resolute carries only 1.3.6-1, so
+# the pair cannot be installed together until this one is published. See
+# .forgejo/workflows/registry.yml for the whole argument.
+#
+# Usage: .forgejo/registry-upload <series> <release>   e.g. "resolute 26.04"
+#
+# This repository carries only debian/. The upstream source comes from the .dsc
+# named in .forgejo/upstream.conf, so a rebase onto a newer upstream is one
+# line there rather than a 250 MB commit. The packaging in debian/ is overlaid
+# on the extracted source, which is what makes this a BACKPORT rather than a
+# plain rebuild: debian/changelog carries our version. Here debian/ is
+# stonking's own, unmodified -- see README.md -- so the version is the whole
+# of the difference, and that is deliberate.
+#
+# The version is <upstream>~ubuntu<release>~ppaN, with N read back from what
+# the registry already holds, so a rebuild of the same upstream bumps the
+# revision instead of colliding. A 409 means this exact version is already
+# published; that is not an error.
+#
+# Needs: root in a throwaway container, network and the Debian build tools.
+# No stored secret: the job's own identity mints the write:package
+# credential, and REGISTRY_TOKEN only overrides it by hand.
+set -euo pipefail
+
+# MINT A REGISTRY CREDENTIAL FROM THIS JOB'S OWN IDENTITY.
+#
+# There is no stored secret behind package publishing any more. A job that
+# sets "enable-openid-connect: true" is handed a short-lived id token; the
+# forge's authorized integration checks its claims against a rule and answers
+# with write:package. See docs/TODO.md in bobbalisa_public.
+#
+# CALLED AT THE POINT OF USE, not once at the top, because an id token lives
+# one hour and a build can outlast that: the nodejs package has taken 2h56m
+# to reach its upload. Minting per upload costs one fast call to the forge and
+# removes the whole class of "worked for every package but the slowest".
+#
+# REGISTRY_TOKEN still wins when it is set, so running this by hand with a
+# personal token behaves exactly as it did before.
+registry_token() {
+  if [ -n "${REGISTRY_TOKEN:-}" ]; then
+    printf '%s' "$REGISTRY_TOKEN"
+    return 0
+  fi
+  if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+    echo "FATAL: no REGISTRY_TOKEN, and no Actions id token to mint one from." >&2
+    echo "       In a workflow, set enable-openid-connect: true on the job." >&2
+    return 1
+  fi
+  curl -sS --fail-with-body \
+    -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+    "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=${REGISTRY_AUDIENCE:-u:1:c757c004-4d6d-4a8f-a231-fdcc8b49114c}" \
+    | sed -n 's/.*"value":"\([^"]*\)".*/\1/p' | grep . || {
+      echo "FATAL: the forge returned no id token" >&2
+      return 1; }
+}
+
+# ------------------------------------------------------- vulnerability scan
+# The repository-root scan in .forgejo/workflows/registry.yml finds nothing
+# here: this repository carries only the packaging, and what ships is fetched
+# or built at build time. So the scan that matters runs below, over the thing
+# that actually ends up in the package.
+#
+# trivy is pinned and comes from this instance's own mirror -- see the
+# trivy-mirror repository -- so a build does not depend on github.com or
+# ghcr.io. The checksum is carried here rather than read from the mirror: one
+# fetched from the same place as the tarball would prove nothing. trivy's
+# cache is left at its default under $HOME, which the root scan has usually
+# already filled, so the database is downloaded once per job and not twice.
+TRIVY_VERSION="${TRIVY_VERSION:-0.77.0}"
+TRIVY_SHA256="${TRIVY_SHA256:-c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6}"
+TRIVY_MIRROR="${TRIVY_MIRROR:-https://forgejo.bobbalisa.org/api/packages/pillarsdotnet/generic/trivy}"
+# Set at the call site, not here: this runs before the script has worked
+# out where the repository is, and under `set -u` naming that variable
+# early is a fatal "unbound variable" rather than an empty string --
+# which is exactly how the first version of this failed, in five
+# repositories at once.
+
+# trivy_scan <fs|rootfs> <path>...
+#
+# "rootfs" for compiled binaries and "fs" for source trees: `trivy fs` over a
+# directory holding a Go binary reports it as "not scanned", while rootfs
+# reads the module set and toolchain version out of it. Getting that wrong is
+# a scan that passes without looking at anything.
+#
+# Everything to be scanned is staged into one directory first, so the scan
+# covers exactly what is named and not whatever else the build left lying
+# about -- a module or crate cache beside it would otherwise be scanned too,
+# and would report findings against code the package never links.
+trivy_scan() {
+  local mode="$1"; shift
+  local dir tgz
+  dir="$(mktemp -d)"
+  mkdir -p "$dir/stage"
+  cp -a "$@" "$dir/stage/"
+  tgz="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+  curl -fsSL -o "$dir/$tgz" "$TRIVY_MIRROR/$TRIVY_VERSION/$tgz"
+  echo "$TRIVY_SHA256  $dir/$tgz" | sha256sum -c - >/dev/null
+  tar -xzf "$dir/$tgz" -C "$dir" trivy
+  "$dir/trivy" "$mode" --no-progress --config "$TRIVY_CONFIG" "$dir/stage"
+}
+
+series="$1"
+release="$2"
+REGISTRY="${REGISTRY:-https://forgejo.bobbalisa.org/api/packages/pillarsdotnet/debian}"
+REGISTRY_USER="${REGISTRY_USER:-pillarsdotnet}"
+
+repo="$(git rev-parse --show-toplevel)"
+cd "$repo"
+# shellcheck source=/dev/null
+. .forgejo/upstream.conf
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# Make the registry an apt source BEFORE build dependencies are resolved.
+#
+# These backports are a set, and this one depends on another of them at build
+# time, not merely at run time: debian/control asks for
+#   node-marked (>= 18~)
+# and resolute's archive stops at 4.2.3. Nothing in any Ubuntu series before
+# stonking satisfies that, so the ONLY package that can is the sibling
+# backport sitting in this registry. Without the source added first,
+# mk-build-deps below fails while the package that would have satisfied it is
+# published and invisible. The check after apt-get update says so in those
+# words rather than leaving apt to.
+#
+# apt must also prefer the registry's version over the archive's where both
+# exist; ~ubuntu<release>~ppaN sorts above the plain archive version, so
+# normal version ordering already does that and no pin is needed.
+echo "=== add the Forgejo registry as an apt source ==="
+install -d /etc/apt/keyrings
+curl -fsS "$REGISTRY/repository.key" -o /etc/apt/keyrings/forgejo-registry.asc
+echo "deb [signed-by=/etc/apt/keyrings/forgejo-registry.asc] $REGISTRY $series main" \
+  >/etc/apt/sources.list.d/forgejo-registry.list
+
+apt-get update -qq
+
+# SANITY: THE SIBLING HAS TO HAVE PUBLISHED FIRST, and this is the one failure
+# worth naming rather than letting apt describe. Both the build dependency and
+# the runtime dependency are node-marked (>= 18~), and no Ubuntu series before
+# stonking carries a node-marked that new -- resolute has 4.2.3. So the only
+# candidate is the sibling backport in the registry, and if it is missing
+# mk-build-deps says nothing more useful than "Unable to install all build-dep
+# packages".
+echo "=== check the sibling backport is available ==="
+apt-cache policy node-marked | sed 's/^/  /' >&2
+marked_cand="$(apt-cache policy node-marked | awk '/Candidate:/{print $2}')"
+if [ -z "$marked_cand" ] || [ "$marked_cand" = "(none)" ]; then
+  echo "FATAL: apt offers no node-marked at all." >&2
+  exit 1
+fi
+if ! dpkg --compare-versions "$marked_cand" ge "18~"; then
+  echo "FATAL: the best node-marked apt can see is $marked_cand, and this" >&2
+  echo "       package needs >= 18~. resolute's archive stops at 4.2.3, so" >&2
+  echo "       the sibling node-marked backport has to publish before this" >&2
+  echo "       one can build. Check the registry's Packages file for" >&2
+  echo "       $series and run node-marked's own Registry workflow first." >&2
+  exit 1
+fi
+echo "  node-marked $marked_cand satisfies the >= 18~ this package needs"
+
+echo "=== install this package's build dependencies ==="
+# Here, not in the workflow: they must be resolved AFTER the registry is an
+# apt source, or a sibling backport's package cannot satisfy them. Verbose on
+# purpose -- `apt-get -qq` hid which dependency was unsatisfiable and turned a
+# one-line "libuv1-dev (>= 1.52.0~) is not installable" into a bare
+# "Unable to install all build-dep packages".
+DEBIAN_FRONTEND=noninteractive mk-build-deps --install --remove \
+  --tool 'apt-get -y --no-install-recommends -o Debug::pkgProblemResolver=true' \
+  debian/control
+
+echo "=== upstream source ==="
+echo "  package: $UPSTREAM_SOURCE"
+echo "  dsc    : $UPSTREAM_DSC"
+# -d downloads without extracting; -u skips the OpenPGP check, which would
+# need Debian's keyring in the container. The .dsc's own sha256sums still
+# cover every tarball, and dpkg-source verifies them on extract below.
+#
+# Output is NOT swallowed, and the exit status is NOT trusted. dget prints its
+# failure and then exits 0 -- the first run of this script hid a plain 404
+# behind >/dev/null and reported nothing but a bare exit 1 three steps later.
+# Debian removes superseded versions from the pool, so a stale UPSTREAM_DSC
+# 404s, which is the single most likely thing to go wrong here.
+( cd "$work" && dget -d -u "$UPSTREAM_DSC" ) || true
+if ! ls "$work"/*.dsc >/dev/null 2>&1; then
+    echo "FATAL: could not fetch $UPSTREAM_DSC" >&2
+    echo "       Debian drops superseded versions from the pool; check" >&2
+    echo "       $(dirname "$UPSTREAM_DSC")/ for the current one and update" >&2
+    echo "       UPSTREAM_DSC in .forgejo/upstream.conf." >&2
+    exit 1
+fi
+dsc="$(ls "$work"/*.dsc)"
+upstream_version="$(dpkg-parsechangelog -l/dev/null --file "$dsc" -SVersion 2>/dev/null || \
+                    awk '/^Version:/{print $2; exit}' "$dsc")"
+echo "  version: $upstream_version"
+
+echo "=== extract (dpkg-source verifies the .dsc checksums) ==="
+#
+# --skip-patches, because the overlay below replaces debian/ wholesale,
+# debian/patches included. A plain extract applies the .dsc's patches first,
+# and replacing debian/ afterwards does not take them back out, so the build
+# would run the extracted copy's patches rather than the ones this repository
+# carries. Left unapplied, dpkg-buildpackage applies the overlaid
+# debian/patches/series itself before it builds. This backport changes none of
+# the four today, and the flag is what keeps that true if it ever does.
+( cd "$work" && dpkg-source --skip-patches -x "$(basename "$dsc")" src >/dev/null )
+
+echo "=== overlay this repository's packaging ==="
+rm -rf "$work/src/debian"
+cp -a debian "$work/src/debian"
+
+# Next ~ppaN for this series: read what the registry already has rather than
+# guessing, so a rebuild of an unchanged upstream does not collide.
+echo "=== decide the revision ==="
+published="$( { curl -fsS "$REGISTRY/dists/$series/main/binary-amd64/Packages" 2>/dev/null || true; } |
+  awk -v p="$UPSTREAM_SOURCE" '/^Package: /{pkg=$2} /^Version: /{if (pkg==p) print $2}' |
+  grep -F "${upstream_version}~ubuntu${release}~ppa" || true )"
+n=1
+if [ -n "$published" ]; then
+  n=$(( $(printf '%s\n' "$published" | sed 's/.*~ppa//' | sort -n | tail -1) + 1 ))
+fi
+version="${upstream_version}~ubuntu${release}~ppa${n}"
+echo "  publishing as: $version"
+
+# SANITY: THE VERSION HAS TO CLEAR THE SIBLING'S Breaks BOUND. Publishing one
+# that does not would leave the pair exactly as broken as before, and the
+# build would still be green -- a backport whose whole purpose quietly failed.
+#
+# The bound is read from the node-marked installed as a build dependency, not
+# written out here, so a Debian upload that raises it again is caught rather
+# than assumed away. Measured 2026-12-23: today's bound is 2.1.1-2~ and
+# 2.1.1-2~ubuntu26.04~ppa1 clears it, because "~" sorts before the end of a
+# string but not before a letter -- "2~ubuntu..." is greater than "2~" and
+# still less than Debian's own "2", which is what a backport revision has to
+# be.
+echo "=== check the version clears node-marked's Breaks bound ==="
+breaks="$(dpkg-query -W -f='${Breaks}' node-marked 2>/dev/null || true)"
+bound="$(printf '%s' "$breaks" | tr ',' '\n' |
+  sed -n 's/.*node-marked-man *( *<< *\([^)]*\)).*/\1/p' | head -1)"
+if [ -z "$bound" ]; then
+  echo "  the installed node-marked declares no Breaks on this package;" >&2
+  echo "  nothing to clear, so nothing to check." >&2
+else
+  echo "  node-marked breaks node-marked-man (<< $bound)"
+  if dpkg --compare-versions "$version" lt "$bound"; then
+    echo "FATAL: $version is below $bound, so the package about to be" >&2
+    echo "       published would still be broken by its own sibling. That" >&2
+    echo "       is the one thing this backport exists to fix. Check" >&2
+    echo "       UPSTREAM_DSC in .forgejo/upstream.conf against the bound" >&2
+    echo "       above: Debian raises it when the pair moves." >&2
+    exit 1
+  fi
+  echo "  $version clears it"
+fi
+
+echo "=== set the changelog entry ==="
+( cd "$work/src" && DEBEMAIL="pillarsdotnet@gmail.com" \
+  DEBFULLNAME="Robert August Vincent II (Bob)" \
+  dch --newversion "$version" --distribution "$series" --force-bad-version \
+      "Rebuild of $UPSTREAM_SOURCE $upstream_version for $series." )
+
+echo "=== build (as an unprivileged user) ==="
+# Not as root. Test suites routinely refuse to run as root, and libuv's says so
+# outright -- "The libuv test suite cannot be run as root" -- which failed the
+# first build here. Launchpad never hit it because its builders are
+# unprivileged; a container is root by default, so the build has to drop
+# privileges itself.
+#
+# Skipping the tests with DEB_BUILD_OPTIONS=nocheck would also have made the
+# build pass, by not running the thing that was complaining. Building as a
+# normal user is what Launchpad did and keeps the test suite doing its job.
+if ! id -u builder >/dev/null 2>&1; then
+    useradd --create-home --shell /bin/bash builder
+fi
+chown -R builder:builder "$work"
+runuser -u builder -- bash -c "cd '$work/src' && dpkg-buildpackage -b -us -uc" || {
+  echo "FATAL: dpkg-buildpackage failed" >&2; exit 1; }
+
+echo "=== scan the built tree ==="
+# The unpacked source, which is what this rebuilds. Its package.json and
+# lockfiles are what trivy reads; the build bundles nothing from npm, since
+# every dependency comes from a Debian package.
+TRIVY_CONFIG="$repo/trivy.yaml"
+trivy_scan fs "$work/src"
+
+# ------------------------------------------------------------- smoke test
+# INSTALL WHAT IS ABOUT TO BE PUBLISHED AND USE IT, before the upload rather
+# than after. A green build only says the compiler was happy; it does not say
+# the deb unpacks, that its dependencies resolve, or that what it ships runs.
+# The registry is what the fleet installs from, so this job is the last thing
+# that can catch a broken package, and only while the deb is still local.
+#
+# apt-get install, not dpkg -i, so the declared dependencies are resolved and
+# tested rather than assumed. That matters more here than in most of these
+# repositories: this package Depends on node-marked (>= 18~), which only the
+# sibling backport in the registry satisfies, so the install is itself a test
+# that the pair works.
+#
+# The expected value is named once, in "want": a failure message that repeats
+# the expectation instead of reading it can disagree with the test it
+# describes.
+
+echo "=== smoke test: install and use the package ===" >&2
+shopt -s nullglob
+smoke_debs=( "$work"/*.deb )
+[ ${#smoke_debs[@]} -gt 0 ] || {
+  echo "FATAL: the build produced no .deb to smoke test" >&2; exit 1; }
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --allow-downgrades \
+  "${smoke_debs[@]}" >&2
+
+smoke_dir="$(mktemp -d)"
+# The heading shape is upstream's own convention, taken from its README:
+# "name(section) -- description" underlined in setext style is what becomes
+# the .TH line. Anything else renders, but renders without a title.
+cat >"$smoke_dir/in.md" <<'SMOKE_MD'
+smoke(1) -- a smoke test
+========================
+
+DESCRIPTION
+-----------
+
+It renders.
+SMOKE_MD
+
+want=".TH"
+smoke="$(marked-man "$smoke_dir/in.md" 2>&1)" || {
+  echo "FATAL: the installed marked-man did not run:" >&2
+  echo "$smoke" >&2
+  exit 1; }
+case "$smoke" in
+  *"$want"*) echo "smoke test passed: marked-man emitted a roff title macro" >&2 ;;
+  *)
+    echo "FATAL: the installed package ran but did not report what was expected." >&2
+    echo "       wanted $want, got: $smoke" >&2
+    exit 1 ;;
+esac
+
+# --------------------------------------------------------- sanity checks
+# Three things the smoke test above does not cover, each a way this package
+# can be built, installed and useless.
+#
+# ROFF THAT man WILL NOT READ is the failure mode that matters: emitting
+# something with a .TH in it is not the same as emitting a manual page. man
+# reads the file and its output has to still carry the words that went in --
+# a renderer that drops the body passes a grep for .TH and fails here.
+echo "=== sanity: man reads what marked-man wrote ===" >&2
+printf '%s\n' "$smoke" >"$smoke_dir/smoke.1"
+rendered="$(man --warnings -l "$smoke_dir/smoke.1" 2>&1 | col -bx || true)"
+case "$rendered" in
+  *"It renders."*) echo "  man rendered the page and the body survived" >&2 ;;
+  *)
+    echo "FATAL: man did not render the page, or dropped its body." >&2
+    echo "$rendered" >&2
+    exit 1 ;;
+esac
+
+# THE PACKAGE'S OWN MANUAL PAGE, which debian/rules generates by running the
+# very tool this package ships over its README. If that step silently emitted
+# nothing, the build still succeeds and the page ships empty.
+echo "=== sanity: the shipped manual page is present and real ===" >&2
+shipped=/usr/share/man/man1/marked-man.1.gz
+[ -f "$shipped" ] || {
+  echo "FATAL: $shipped is missing from the installed package." >&2; exit 1; }
+if ! zcat "$shipped" | grep -q '^\.TH'; then
+  echo "FATAL: $shipped carries no .TH line, so the build's own" >&2
+  echo "       marked-man run produced nothing usable." >&2
+  exit 1
+fi
+echo "  $shipped carries a title macro" >&2
+
+# THE MODULE, not just the command. dh-nodejs installs both, and the sibling
+# node-marked's build depends on this one as a LIBRARY -- marked.use(markedMan)
+# -- not through /usr/bin. A package whose bin link works and whose module
+# does not resolve would break that build and pass everything above.
+echo "=== sanity: the module loads under the container's node ===" >&2
+node_smoke="$(nodejs --input-type=module -e \
+  "import { marked } from 'marked';
+   import markedMan from 'marked-man';
+   marked.use(markedMan);
+   process.stdout.write(marked.parse('# foo\\n\\nhello\\n',
+     { name: 'foo', date: '1979-01-01' }));" 2>&1)" || {
+  import_failed=1; }
+case "${import_failed:-}${node_smoke}" in
+  1*)
+    echo "FATAL: marked-man does not load as a module:" >&2
+    echo "$node_smoke" >&2
+    exit 1 ;;
+  *".TH"*) echo "  marked.use(markedMan) renders roff" >&2 ;;
+  *)
+    echo "FATAL: the module loaded but rendered no roff:" >&2
+    echo "$node_smoke" >&2
+    exit 1 ;;
+esac
+
+echo "=== upload ==="
+shopt -s nullglob
+debs=( "$work"/*.deb "$work"/*.ddeb )
+[ ${#debs[@]} -gt 0 ] || { echo "FATAL: the build produced no .deb" >&2; exit 1; }
+for deb in "${debs[@]}"; do
+  code="$(curl -sS -o /dev/null -w '%{http_code}' -u "$REGISTRY_USER:$(registry_token)" \
+          --upload-file "$deb" "$REGISTRY/pool/$series/main/upload")"
+  case "$code" in
+    20*) echo "  uploaded $(basename "$deb")" ;;
+    409) echo "  already present: $(basename "$deb")" ;;
+    *)   echo "FATAL: upload of $(basename "$deb") failed with HTTP $code" >&2; exit 1 ;;
+  esac
+done
+echo "=== done: $version ==="
