@@ -79,9 +79,12 @@ can build, install and still be useless:
 
 - `man` reads the generated `roff` **and the body survives it**. Emitting
   something with a `.TH` in it isn't the same as emitting a manual page.
-- `/usr/share/man/man1/marked-man.1.gz` exists and carries a `.TH`. The build
-  generates it by running this very tool over its own `README`, and a step
-  that silently emits nothing still leaves a successful build.
+- The `.deb` ships `/usr/share/man/man1/marked-man.1.gz` and it carries a
+  `.TH`. The build generates that page by running this very tool over its own
+  `README`, and a step that silently emits nothing still leaves a successful
+  build. The check reads the `.deb` rather than the filesystem, because
+  Ubuntu's container images configure `dpkg` to throw every manual page away
+  on install.
 - `marked.use(markedMan)` renders `roff` under the container's `node`. The
   sibling's build uses this as a **library**, not through `/usr/bin`, so a
   working `bin` link and a module that won't resolve would pass everything

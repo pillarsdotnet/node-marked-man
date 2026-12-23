@@ -352,8 +352,25 @@ esac
 # reads the file and its output has to still carry the words that went in --
 # a renderer that drops the body passes a grep for .TH and fails here.
 echo "=== sanity: man reads what marked-man wrote ===" >&2
+# UBUNTU'S CONTAINER IMAGES DIVERT /usr/bin/man TO A STUB that prints "This
+# system has been minimized" and exits, so installing man-db does not put a
+# working man on PATH -- the real binary lands at the diverted name. Measured
+# in ubuntu:26.04 on 2026-12-23: "local diversion of /usr/bin/man to
+# /usr/bin/man.REAL", with a 320-byte script at the original path. The first
+# version of this check read that message as "man dropped the body" and
+# failed the build.
+#
+# dpkg-divert --truename prints the real name, and returns the path unchanged
+# where nothing is diverted, so this is also correct on an ordinary system.
+# groff-base needs no handling: it is a hard Depends of man-db, so it arrives
+# even under --no-install-recommends.
+man_bin="$(dpkg-divert --truename /usr/bin/man)"
+[ -x "$man_bin" ] || {
+  echo "FATAL: no usable man at $man_bin. man-db is a build dependency of" >&2
+  echo "       this package (man-db <!nocheck>), so it should be here." >&2
+  exit 1; }
 printf '%s\n' "$smoke" >"$smoke_dir/smoke.1"
-rendered="$(man --warnings -l "$smoke_dir/smoke.1" 2>&1 | col -bx || true)"
+rendered="$("$man_bin" --warnings -l "$smoke_dir/smoke.1" 2>&1 | col -bx || true)"
 case "$rendered" in
   *"It renders."*) echo "  man rendered the page and the body survived" >&2 ;;
   *)
@@ -365,16 +382,36 @@ esac
 # THE PACKAGE'S OWN MANUAL PAGE, which debian/rules generates by running the
 # very tool this package ships over its README. If that step silently emitted
 # nothing, the build still succeeds and the page ships empty.
+# READ IT OUT OF THE .deb, NOT OFF THE FILESYSTEM. Ubuntu's container images
+# ship path-exclude=/usr/share/man/* in /etc/dpkg/dpkg.cfg.d/excludes, so
+# dpkg throws every manual page away on install; a check against
+# /usr/share/man would fail here while the package ships the page perfectly.
+# The .deb is what gets published, so the .deb is what to look in -- which is
+# the better test anyway, being independent of how the container configured
+# dpkg.
 echo "=== sanity: the shipped manual page is present and real ===" >&2
-shipped=/usr/share/man/man1/marked-man.1.gz
-[ -f "$shipped" ] || {
-  echo "FATAL: $shipped is missing from the installed package." >&2; exit 1; }
-if ! zcat "$shipped" | grep -q '^\.TH'; then
-  echo "FATAL: $shipped carries no .TH line, so the build's own" >&2
+shipped=./usr/share/man/man1/marked-man.1.gz
+page=""
+for deb in "${smoke_debs[@]}"; do
+  if page="$(dpkg-deb --fsys-tarfile "$deb" 2>/dev/null |
+             tar -xOf - "$shipped" 2>/dev/null | zcat 2>/dev/null)" &&
+     [ -n "$page" ]; then
+    echo "  found ${shipped#.} in $(basename "$deb")" >&2
+    break
+  fi
+  page=""
+done
+[ -n "$page" ] || {
+  echo "FATAL: no .deb built here ships ${shipped#.}, or it is empty." >&2
+  echo "       debian/rules generates it by running this package's own" >&2
+  echo "       marked-man over its README, and a step that silently emits" >&2
+  echo "       nothing still leaves a successful build." >&2
+  exit 1; }
+printf '%s\n' "$page" | grep -q '^\.TH' || {
+  echo "FATAL: ${shipped#.} carries no .TH line, so the build's own" >&2
   echo "       marked-man run produced nothing usable." >&2
-  exit 1
-fi
-echo "  $shipped carries a title macro" >&2
+  exit 1; }
+echo "  it carries a title macro" >&2
 
 # THE MODULE, not just the command. dh-nodejs installs both, and the sibling
 # node-marked's build depends on this one as a LIBRARY -- marked.use(markedMan)
