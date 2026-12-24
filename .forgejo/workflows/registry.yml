@@ -107,10 +107,13 @@ jobs:
           git checkout "$GITHUB_SHA"
           git config --global --add safe.directory "$PWD"
       # Fail fast, before the build: a finding should cost a minute rather
-      # than a whole build. trivy.yaml in the repository root carries the
-      # settings -- which mirror to pull the database from, and exit-code 1 so
-      # that any finding at any severity fails -- so this runs the same scan a
-      # bare `trivy fs .` runs by hand.
+      # than a whole build. trivy.yaml in the repository root carries exit-code
+      # 1, so that any finding at any severity fails. It does NOT carry the
+      # database mirror any more: that is site configuration and the file is
+      # published with the package, so it holds a placeholder and the real value
+      # arrives as TRIVY_DB_REPOSITORY below. trivy reads a flag first, then the
+      # environment, then the file, so the variable wins. A scan by hand needs
+      # that variable exported, or it fails on the database fetch.
       #
       # Binary and database both come from this instance, via the trivy-mirror
       # repository, for the same reason everything else here does: a build
@@ -129,6 +132,7 @@ jobs:
           TRIVY_VERSION: 0.77.0
           TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
           TRIVY_MIRROR: https://forgejo.bobbalisa.org/api/packages/pillarsdotnet/generic/trivy
+          TRIVY_DB_REPOSITORY: forgejo.bobbalisa.org/pillarsdotnet/trivy-db
         run: |
           set -eu
           tgz="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"

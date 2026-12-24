@@ -77,6 +77,8 @@ registry_token() {
 TRIVY_VERSION="${TRIVY_VERSION:-0.77.0}"
 TRIVY_SHA256="${TRIVY_SHA256:-c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6}"
 TRIVY_MIRROR="${TRIVY_MIRROR:-https://forgejo.bobbalisa.org/api/packages/pillarsdotnet/generic/trivy}"
+TRIVY_DB_REPOSITORY="${TRIVY_DB_REPOSITORY:-forgejo.bobbalisa.org/pillarsdotnet/trivy-db}"
+export TRIVY_DB_REPOSITORY
 # Set at the call site, not here: this runs before the script has worked
 # out where the repository is, and under `set -u` naming that variable
 # early is a fatal "unbound variable" rather than an empty string --
