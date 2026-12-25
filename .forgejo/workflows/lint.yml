@@ -11,6 +11,27 @@ name: Lint
 on:
   push:
     branches: [main]
+    # RUN ON PUSH ONLY FOR WHAT THE CALLER IGNORES. The caller
+    # next door invokes this workflow, so without this list every
+    # ordinary push linted twice. These are exactly the paths that
+    # caller skips, so a push touching only documentation or lint
+    # configuration still gets linted here, and nothing else does.
+    #
+    # A push touching BOTH an ignored path and a built one still
+    # lints twice. That case cannot be expressed in paths filters
+    # and is left as it is.
+    paths:
+      - "**.md"
+      - ".forgejo/**"
+      - ".github/**"
+      - ".editorconfig"
+      - ".gitattributes"
+      - ".markdownlint.yaml"
+      - ".pre-commit-config.yaml"
+      - ".shellcheckrc"
+      - ".vale.ini"
+      - ".vale/**"
+      - ".yamllint"
   pull_request:
   workflow_dispatch:
   # Called by registry.yml, so publishing waits on a green lint rather
