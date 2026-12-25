@@ -72,17 +72,121 @@ jobs:
           tar -xzf "$tgz" trivy
           rm -f "$tgz"
 
-      # exit-code 0 because trivy.yaml sets 1: this pass describes the
-      # tree, and judging it is trivy.yml's job. Dependency-Track should
-      # learn about a vulnerable tree, not only about clean ones.
-      - name: Describe the tree as a CycloneDX SBOM
+      # INVENTORY WHAT SHIPS, NOT WHAT IS COMMITTED. A source-tree scan
+      # finds components only where a dependency manifest is committed,
+      # and a packaging repository carries debian/ alone - the payload is
+      # fetched at build time and is in no commit. Measured 2026-12-25
+      # across the estate: 4 of 28 projects held anything at all.
+      #
+      # So this scans the BUILT PACKAGE, pulled from the estate's own
+      # registry. No build is needed here: the .deb is already published,
+      # and inventorying the published artefact is what an inventory is
+      # for. A repository that publishes nothing falls back to its source
+      # tree, which is all there is to describe.
+      #
+      # ONE PROJECT VERSION PER SERIES, which settles the question the
+      # plan left open. A resolute .deb and a stonking one are different
+      # artefacts; their versions already differ by the ~ubuntu<release>
+      # suffix, so they land as separate versions of one project.
+      - name: Describe what ships as a CycloneDX SBOM
+        id: scan
+        env:
+          REGISTRY: https://forgejo.bobbalisa.org/api/packages/pillarsdotnet/debian
+          # The estate's active series. A series absent from the registry
+          # for this source is skipped, so listing one that a given
+          # repository does not build costs a 404 and nothing else.
+          SERIES: "resolute stonking"
         run: |
           set -eu
           ign=""
           [ -f .trivyignore.yaml ] && ign="--ignorefile .trivyignore.yaml"
-          # shellcheck disable=SC2086
-          ./trivy fs --no-progress --format cyclonedx --exit-code 0 \
-            --output bom.json $ign .
+
+          # The SOURCE package name, which is not always the repository
+          # name: this estate publishes library/ as home-library and
+          # dropbear/ as dropbear-bin.
+          src=""
+          [ -f debian/changelog ] && src="$(dpkg-parsechangelog -S Source)"
+          [ -n "$src" ] || src="${GITHUB_REPOSITORY##*/}"
+          echo "source package: $src"
+
+          mkdir -p boms
+          for series in $SERIES; do
+            idx="$(curl -fsS --max-time 60 \
+              "${REGISTRY}/dists/${series}/main/binary-amd64/Packages" \
+              2>/dev/null || true)"
+            [ -n "$idx" ] || continue
+
+            # Stanza-per-record. Source may carry a version in parens,
+            # and is absent when the binary name equals the source name.
+            rows="$(printf '%s\n' "$idx" | awk -v want="$src" '
+              BEGIN { RS = "" }
+              {
+                pkg = ""; sp = ""; ver = ""; fn = ""
+                n = split($0, L, "\n")
+                for (i = 1; i <= n; i++) {
+                  if (L[i] ~ /^Package: /)       pkg = substr(L[i], 10)
+                  else if (L[i] ~ /^Source: /)   sp  = substr(L[i], 9)
+                  else if (L[i] ~ /^Version: /)  ver = substr(L[i], 10)
+                  else if (L[i] ~ /^Filename: /) fn  = substr(L[i], 11)
+                }
+                sub(/ .*$/, "", sp)
+                if (sp == "") sp = pkg
+                if (sp == want && pkg !~ /-dbg(sym)?$/)
+                  print pkg "\t" ver "\t" fn
+              }')"
+            [ -n "$rows" ] || { echo "$series: not published"; continue; }
+
+            # Highest version by dpkg ordering, not by sort order: the
+            # index is not ordered, and reading the first entry reported
+            # a downgrade when this was checked by hand.
+            best=""
+            for v in $(printf '%s\n' "$rows" | cut -f2 | sort -u); do
+              if [ -z "$best" ] || dpkg --compare-versions "$v" gt "$best"
+              then best="$v"; fi
+            done
+            echo "$series: $src $best"
+
+            root="$(mktemp -d)"
+            printf '%s\n' "$rows" \
+            | awk -F'\t' -v v="$best" '$2 == v { print $3 }' \
+            | while read -r fn; do
+                [ -n "$fn" ] || continue
+                deb="$(mktemp)"
+                curl -fsSL --max-time 600 -o "$deb" "${REGISTRY}/${fn}" \
+                  && dpkg-deb -x "$deb" "$root" \
+                  && echo "  unpacked $(basename "$fn")"
+                rm -f "$deb"
+              done
+
+            # rootfs, not fs: these are compiled binaries and installed
+            # trees, which is what rootfs is for. See the note in
+            # registry-upload, which draws the same distinction.
+            # shellcheck disable=SC2086
+            ./trivy rootfs --no-progress --format cyclonedx --exit-code 0 \
+              --output "boms/${series}.json" $ign "$root" || true
+            rm -rf "$root"
+            # printf, NOT echo: the runner's /bin/sh is dash, which does
+            # not interpret \t in echo, so this wrote a literal
+            # backslash-t and the upload loop below matched nothing -
+            # a green run that published no SBOM at all.
+            [ -s "boms/${series}.json" ] \
+              && printf '%s\t%s\n' "$series" "$best" >> boms/index.tsv
+          done
+
+          # Nothing published anywhere: describe the source tree instead.
+          if [ ! -s boms/index.tsv ]; then
+            echo "no published package; describing the source tree"
+            if [ -f debian/changelog ]; then
+              v="$(dpkg-parsechangelog -S Version)"
+            else
+              v="${GITHUB_SHA:0:12}"
+            fi
+            # shellcheck disable=SC2086
+            ./trivy fs --no-progress --format cyclonedx --exit-code 0 \
+              --output boms/source.json $ign .
+            printf 'source\t%s\n' "$v" >> boms/index.tsv
+          fi
+          echo "boms:"; cat boms/index.tsv
 
       - name: Read the upload key from OpenBao
         id: dt
@@ -98,49 +202,57 @@ jobs:
           kv-path: "dependency-track/ci"
           field: "api_key"
 
-      - name: Publish the SBOM
+      - name: Publish the SBOMs
         env:
           DT_API_KEY: "${{ steps.dt.outputs.value }}"
           DT_URL: "${{ vars.DEPENDENCY_TRACK_URL }}"
         run: |
           set -eu
-          # The project is this repository and the version is what the
-          # package would be released as, so Dependency-Track's history
-          # lines up with the registry's. Repositories that publish
-          # nothing fall back to the commit.
           name="${GITHUB_REPOSITORY##*/}"
-          if [ -f debian/changelog ]; then
-            version="$(dpkg-parsechangelog -S Version 2>/dev/null \
-              || sed -n '1s/.*(\([^)]*\)).*/\1/p' debian/changelog)"
-          else
-            version="${GITHUB_SHA:0:12}"
-          fi
-          echo "uploading $name $version"
-          # --form-string, not -F, for every value that is not a file: one
-          # beginning with @ or < would otherwise be read as a filename.
-          out="$(curl -fsS --max-time 120 -X POST "${DT_URL}/api/v1/bom" \
-            -H "X-Api-Key: ${DT_API_KEY}" \
-            -F "bom=@bom.json" \
-            --form-string "projectName=${name}" \
-            --form-string "projectVersion=${version}" \
-            --form-string "autoCreate=true")"
-          token="$(printf '%s' "$out" \
-            | grep -oE '"token"[[:space:]]*:[[:space:]]*"[^"]+"' \
-            | sed -E 's/.*"([^"]+)"$/\1/')"
-          if [ -z "$token" ]; then
-            echo "::error::no token in the response"
-            exit 1
-          fi
-          echo "accepted as $token"
-          # Wait for it to be processed, so a green run means the document
-          # was imported and analysed rather than merely accepted. Give up
-          # after two minutes rather than hanging.
-          for _ in $(seq 1 40); do
-            s="$(curl -fsS --max-time 20 \
+          rc=0
+          sent=0
+          while IFS="$(printf '\t')" read -r which version; do
+            [ -n "$which" ] || continue
+            f="boms/${which}.json"
+            [ -s "$f" ] || continue
+            echo "uploading $name $version from $f"
+            # --form-string for every value that is not a file: one
+            # beginning with @ or < would be read as a filename.
+            out="$(curl -fsS --max-time 180 -X POST "${DT_URL}/api/v1/bom" \
               -H "X-Api-Key: ${DT_API_KEY}" \
-              "${DT_URL}/api/v1/event/token/${token}")"
-            case "$s" in
-              *'"processing":false'*) echo "processed"; break ;;
-            esac
-            sleep 3
-          done
+              -F "bom=@${f}" \
+              --form-string "projectName=${name}" \
+              --form-string "projectVersion=${version}" \
+              --form-string "autoCreate=true")" || {
+                echo "::error::upload failed for $version"; rc=1; continue; }
+            token="$(printf '%s' "$out" \
+              | grep -oE '"token"[[:space:]]*:[[:space:]]*"[^"]+"' \
+              | sed -E 's/.*"([^"]+)"$/\1/')"
+            if [ -z "$token" ]; then
+              echo "::error::no token in the response for $version"
+              rc=1; continue
+            fi
+            echo "  accepted as $token"
+            sent=$((sent + 1))
+            # Wait for it to be processed, so a green run means imported
+            # and analysed rather than merely accepted.
+            for _ in $(seq 1 40); do
+              st="$(curl -fsS --max-time 20 -H "X-Api-Key: ${DT_API_KEY}" \
+                "${DT_URL}/api/v1/event/token/${token}")"
+              case "$st" in
+                *'"processing":false'*) echo "  processed"; break ;;
+              esac
+              sleep 3
+            done
+          done < boms/index.tsv
+
+          # A RUN THAT UPLOADS NOTHING IS A FAILURE, not a quiet pass.
+          # The first version of this reported success having published
+          # no document, because the loop read a file it could not parse.
+          want="$(grep -c . boms/index.tsv || true)"
+          echo "uploaded ${sent} of ${want}"
+          if [ "$sent" -lt "$want" ]; then
+            echo "::error::only ${sent} of ${want} SBOMs reached the server"
+            rc=1
+          fi
+          exit "$rc"
