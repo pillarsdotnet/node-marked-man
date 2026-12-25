@@ -1,0 +1,146 @@
+# Copyright (c) 2026 Robert August Vincent II <pillarsdotnet@gmail.com>
+# Co-author: Claude Code.
+# Describe the source tree as a CycloneDX SBOM and publish it to
+# Dependency-Track.
+#
+# WHY THIS IS A WORKFLOW OF ITS OWN RATHER THAN A STEP IN trivy.yml.
+# Forgejo 17.0.2 puts the workflow that was TRIGGERED in the token's
+# workflow_ref claim, and issues no job_workflow_ref beside it - the claim
+# set in services/actions/auth.go is fixed. So a job defined in a called
+# workflow claims its CALLER, and an OpenBao binding naming the called
+# file never matches. Measured on atuin-debian 2026-12-25.
+#
+# While the upload lived in trivy.yml the binding therefore had to name
+# build.yml and registry.yml, which let every job in those workflows read
+# the Dependency-Track key - including the build job that compiles
+# third-party upstream source. Here the binding names this file, and the
+# only thing that runs beside the upload is a checkout and a scan.
+#
+# IT GATES NOTHING, deliberately. Two independent workflows are not
+# ordered on this forge, so this could not gate a build even if it tried;
+# trivy.yml is the gate and this is reporting. A failure here means the
+# estate's component inventory is stale, not that the tree is unsafe.
+#
+# IT COSTS A SECOND SCAN per push, over the one trivy.yml runs. That is
+# the price of a binding that names one workflow instead of two, and it
+# was paid deliberately.
+name: SBOM
+
+on:
+  push:
+    branches: [main]
+    # THE CALLER'S OWN IGNORE LIST, so a documentation or
+    # lint-configuration push does not re-upload a document
+    # identical to the one already stored.
+    paths-ignore:
+      - "**.md"
+      - ".forgejo/**"
+      - ".github/**"
+      - ".editorconfig"
+      - ".gitattributes"
+      - ".markdownlint.yaml"
+      - ".pre-commit-config.yaml"
+      - ".shellcheckrc"
+      - ".vale.ini"
+      - ".vale/**"
+      - ".yamllint"
+  workflow_dispatch:
+
+# AT WORKFLOW LEVEL AS WELL AS ON THE JOB. A called workflow's job-level
+# flag was not honoured by Forgejo 17.0.2; this one is not called, but
+# both are carried for the same reason trivy.yml used to.
+enable-openid-connect: true
+
+jobs:
+  sbom:
+    runs-on: ubuntu-latest
+    enable-openid-connect: true
+    env:
+      TRIVY_VERSION: 0.77.0
+      TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+      TRIVY_MIRROR: https://forgejo.bobbalisa.org/api/packages/pillarsdotnet/generic/trivy
+      TRIVY_DB_REPOSITORY: forgejo.bobbalisa.org/pillarsdotnet/trivy-db
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch trivy
+        run: |
+          set -eu
+          tgz="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -fsSL -o "$tgz" "${TRIVY_MIRROR}/${TRIVY_VERSION}/${tgz}"
+          echo "${TRIVY_SHA256}  ${tgz}" | sha256sum -c -
+          tar -xzf "$tgz" trivy
+          rm -f "$tgz"
+
+      # exit-code 0 because trivy.yaml sets 1: this pass describes the
+      # tree, and judging it is trivy.yml's job. Dependency-Track should
+      # learn about a vulnerable tree, not only about clean ones.
+      - name: Describe the tree as a CycloneDX SBOM
+        run: |
+          set -eu
+          ign=""
+          [ -f .trivyignore.yaml ] && ign="--ignorefile .trivyignore.yaml"
+          # shellcheck disable=SC2086
+          ./trivy fs --no-progress --format cyclonedx --exit-code 0 \
+            --output bom.json $ign .
+
+      - name: Read the upload key from OpenBao
+        id: dt
+        # THE FULL URL, because DEFAULT_ACTIONS_URL is unset and so
+        # defaults to code.forgejo.org: a bare owner/repo would be looked
+        # for there rather than on this instance.
+        uses: https://forgejo.bobbalisa.org/pillarsdotnet/ci-actions/read-kv-secret@main
+        with:
+          # A VARIABLE, NOT A LITERAL: this branch is going public and an
+          # internal address written here would be published with it.
+          bao-addr: "${{ vars.OPENBAO_ADDR }}"
+          bao-role: "kv-dependency-track"
+          kv-path: "dependency-track/ci"
+          field: "api_key"
+
+      - name: Publish the SBOM
+        env:
+          DT_API_KEY: "${{ steps.dt.outputs.value }}"
+          DT_URL: "${{ vars.DEPENDENCY_TRACK_URL }}"
+        run: |
+          set -eu
+          # The project is this repository and the version is what the
+          # package would be released as, so Dependency-Track's history
+          # lines up with the registry's. Repositories that publish
+          # nothing fall back to the commit.
+          name="${GITHUB_REPOSITORY##*/}"
+          if [ -f debian/changelog ]; then
+            version="$(dpkg-parsechangelog -S Version 2>/dev/null \
+              || sed -n '1s/.*(\([^)]*\)).*/\1/p' debian/changelog)"
+          else
+            version="${GITHUB_SHA:0:12}"
+          fi
+          echo "uploading $name $version"
+          # --form-string, not -F, for every value that is not a file: one
+          # beginning with @ or < would otherwise be read as a filename.
+          out="$(curl -fsS --max-time 120 -X POST "${DT_URL}/api/v1/bom" \
+            -H "X-Api-Key: ${DT_API_KEY}" \
+            -F "bom=@bom.json" \
+            --form-string "projectName=${name}" \
+            --form-string "projectVersion=${version}" \
+            --form-string "autoCreate=true")"
+          token="$(printf '%s' "$out" \
+            | grep -oE '"token"[[:space:]]*:[[:space:]]*"[^"]+"' \
+            | sed -E 's/.*"([^"]+)"$/\1/')"
+          if [ -z "$token" ]; then
+            echo "::error::no token in the response"
+            exit 1
+          fi
+          echo "accepted as $token"
+          # Wait for it to be processed, so a green run means the document
+          # was imported and analysed rather than merely accepted. Give up
+          # after two minutes rather than hanging.
+          for _ in $(seq 1 40); do
+            s="$(curl -fsS --max-time 20 \
+              -H "X-Api-Key: ${DT_API_KEY}" \
+              "${DT_URL}/api/v1/event/token/${token}")"
+            case "$s" in
+              *'"processing":false'*) echo "processed"; break ;;
+            esac
+            sleep 3
+          done

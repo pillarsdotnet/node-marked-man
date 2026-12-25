@@ -1,49 +1,35 @@
 # Copyright (c) 2026 Robert August Vincent II <pillarsdotnet@gmail.com>
 # Co-author: Claude Code.
-# Scan the working tree for known vulnerabilities, and publish what it found
-# as a CycloneDX SBOM to Dependency-Track.
+# Fail the run if the source tree carries a known vulnerability.
 #
-# CALLED, NOT TRIGGERED. There is no push: here, and that is the point. This
-# Forgejo has no workflow_run trigger, so a workflow that runs on its own
-# cannot gate another one - measured on PSScriptAnalyzer 2026-12-22, where
-# registry.yml finished 25 seconds before the lint it was meant to wait for.
-# What does work is a local reusable workflow, so registry.yml and build.yml
-# call this and gate on it with needs:. Running on push as well would scan
-# twice per commit and POST the same SBOM to the same project version twice.
+# CALLED, NOT TRIGGERED. There is no push: here, and that is the point.
+# This Forgejo has no workflow_run trigger, so a workflow that runs on its
+# own cannot gate another - measured on PSScriptAnalyzer 2026-12-22, where
+# registry.yml finished 25 seconds before the lint it was meant to wait
+# for. A local reusable workflow does gate, so registry.yml and build.yml
+# call this and depend on it with needs:.
 #
-# ONE RUN, NOT ONE PER SERIES. The scan used to sit inside the publish job's
-# matrix, so it ran once per release. For a vulnerability gate that was
-# merely redundant; for an SBOM it would be two uploads racing each other.
+# IT HOLDS NO CREDENTIAL, and carries no enable-openid-connect. The SBOM
+# upload used to live here and needed one; it moved to sbom.yml so that
+# the OpenBao binding could name the workflow that reads the key. See the
+# header there. What is left is a scan and an exit status, which need
+# nothing from the forge.
 #
-# THE UPLOAD HOLDS NO LONG-LIVED CREDENTIAL. Dependency-Track's own OIDC is
-# for human logins - it provisions users and maps teams from a groups claim
-# that Forgejo Actions tokens do not carry - so its machine auth is an API
-# key, capped at 366 days. Rather than put that key in a forge secret, it
-# lives in OpenBao and this job reads it by proving who it is with the id
-# token the forge signs for this run. OpenBao's role is bound to this file
-# by name, so no other workflow in the repository can read it.
+# ONE RUN, NOT ONE PER SERIES. The scan used to sit inside the publish
+# job's matrix and ran once per release, which was redundant for a gate.
 name: Trivy
 
 on:
   workflow_call:
   workflow_dispatch:
 
-# AT WORKFLOW LEVEL AS WELL AS ON THE JOB. A called workflow's job-level
-# flag was not honoured by Forgejo 17.0.2 on 2026-12-25: the job reported
-# no id token even with the job-level setting the direct dispatch had
-# worked with. The parser reads the job setting first and falls back to
-# this one, so carrying both costs nothing and covers the case.
-enable-openid-connect: true
-
 jobs:
   trivy:
     runs-on: ubuntu-latest
-    # The id token below does not exist without this.
-    enable-openid-connect: true
     env:
-      # Pinned here with its checksum, and fetched from this instance's own
-      # mirror, so a build does not depend on ghcr.io being up. The checksum
-      # lives here rather than beside the tarball: one fetched from the same
+      # Pinned with its checksum and fetched from this instance's own
+      # mirror, so a build does not depend on ghcr.io. The checksum lives
+      # here rather than beside the tarball: one fetched from the same
       # place as the file proves nothing.
       TRIVY_VERSION: 0.77.0
       TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
@@ -61,85 +47,9 @@ jobs:
           tar -xzf "$tgz" trivy
           rm -f "$tgz"
 
-      # THE SBOM IS WRITTEN BEFORE THE GATE RUNS, so Dependency-Track learns
-      # about a vulnerable tree rather than only about clean ones. exit-code
-      # is forced to 0 here because trivy.yaml sets 1: this pass describes
-      # the tree, the next pass judges it.
-      - name: Describe the tree as a CycloneDX SBOM
-        run: |
-          set -eu
-          # A repository that carries an ignore file means it to apply to
-          # every scan of its tree, not only the one in its own script.
-          ign=""
-          [ -f .trivyignore.yaml ] && ign="--ignorefile .trivyignore.yaml"
-          # shellcheck disable=SC2086
-          ./trivy fs --no-progress --format cyclonedx --exit-code 0 \
-            --output bom.json $ign .
-
-      - name: Read the upload key from OpenBao
-        id: dt
-        # THE FULL URL, because DEFAULT_ACTIONS_URL is unset and so defaults
-        # to code.forgejo.org: a bare owner/repo would be looked for there
-        # rather than on this instance.
-        uses: https://forgejo.bobbalisa.org/pillarsdotnet/ci-actions/read-kv-secret@main
-        with:
-          # A VARIABLE, NOT A LITERAL, for the reason mirror.yml gives: this
-          # branch is going public and an internal address written here
-          # would be published with it.
-          bao-addr: "${{ vars.OPENBAO_ADDR }}"
-          bao-role: "kv-dependency-track"
-          kv-path: "dependency-track/ci"
-          field: "api_key"
-
-      - name: Publish the SBOM
-        env:
-          DT_API_KEY: "${{ steps.dt.outputs.value }}"
-          DT_URL: "${{ vars.DEPENDENCY_TRACK_URL }}"
-        run: |
-          set -eu
-          # The project is this repository and the version is what the
-          # package would be released as, so Dependency-Track's history
-          # lines up with the registry's. Repositories that publish nothing
-          # fall back to the commit.
-          name="${GITHUB_REPOSITORY##*/}"
-          if [ -f debian/changelog ]; then
-            version="$(dpkg-parsechangelog -S Version 2>/dev/null \
-              || sed -n '1s/.*(\([^)]*\)).*/\1/p' debian/changelog)"
-          else
-            version="${GITHUB_SHA:0:12}"
-          fi
-          echo "uploading $name $version"
-          # --form-string, not -F: a value beginning with @ or < would
-          # otherwise be read as a filename.
-          out="$(curl -fsS --max-time 120 -X POST "${DT_URL}/api/v1/bom" \
-            -H "X-Api-Key: ${DT_API_KEY}" \
-            -F "bom=@bom.json" \
-            --form-string "projectName=${name}" \
-            --form-string "projectVersion=${version}" \
-            --form-string "autoCreate=true")"
-          token="$(printf '%s' "$out" \
-            | grep -oE '"token"[[:space:]]*:[[:space:]]*"[^"]+"' \
-            | sed -E 's/.*"([^"]+)"$/\1/')"
-          if [ -z "$token" ]; then
-            echo "::error::no token in the response"
-            exit 1
-          fi
-          echo "accepted as $token"
-          # COMPLETED means imported AND analysed AND policy-evaluated, so
-          # waiting for it makes this a usable gate rather than a fire and
-          # forget. Give up after two minutes rather than hanging a build.
-          for _ in $(seq 1 40); do
-            s="$(curl -fsS --max-time 20 \
-              -H "X-Api-Key: ${DT_API_KEY}" \
-              "${DT_URL}/api/v1/event/token/${token}")"
-            case "$s" in
-              *'"processing":false'*) echo "processed"; break ;;
-            esac
-            sleep 3
-          done
-
-      # LAST, so a finding fails the job after the SBOM has been recorded.
-      # trivy.yaml carries exit-code 1, so any finding at any severity fails.
+      # trivy.yaml in the repository root carries exit-code 1, so any
+      # finding at any severity fails. A repository with no trivy.yaml is
+      # scanned with trivy's defaults and so reports without failing.
       - name: Fail on a known vulnerability
         run: |
           set -eu
