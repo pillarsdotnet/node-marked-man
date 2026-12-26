@@ -215,6 +215,18 @@ jobs:
             [ -n "$which" ] || continue
             f="boms/${which}.json"
             [ -s "$f" ] || continue
+            # THE SERIES IS PART OF THE VERSION, always, even when the
+            # package version already encodes it. A resolute .deb and a
+            # stonking one are different artefacts built from different
+            # base images, and most of this estate's packaging does not
+            # put the series in the version at all: atuin publishes
+            # 18.29.0-1 to both series, so without this both uploads
+            # landed on one project version and the second silently
+            # replaced the first. Measured 2026-12-25, which is how this
+            # was found. The redundancy for the few packages that do
+            # encode it is a small price for never having to wonder which
+            # series a component list describes.
+            version="${version} (${which})"
             echo "uploading $name $version from $f"
             # --form-string for every value that is not a file: one
             # beginning with @ or < would be read as a filename.
