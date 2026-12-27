@@ -215,33 +215,47 @@ jobs:
             [ -n "$which" ] || continue
             f="boms/${which}.json"
             [ -s "$f" ] || continue
-            # THE SERIES IS PART OF THE VERSION, always, even when the
-            # package version already encodes it. A resolute .deb and a
-            # stonking one are different artefacts built from different
-            # base images, and most of this estate's packaging does not
-            # put the series in the version at all: atuin publishes
-            # 18.29.0-1 to both series, so without this both uploads
-            # landed on one project version and the second silently
-            # replaced the first. Measured 2026-12-25, which is how this
-            # was found. The redundancy for the few packages that do
-            # encode it is a small price for never having to wonder which
-            # series a component list describes.
-            version="${version} (${which})"
-            echo "uploading $name $version from $f"
+            # A PROJECT PER SERIES, not a series folded into the version.
+            # Both uploads used to land on one project as
+            # "18.29.0-1 (resolute)" and "18.29.0-1 (stonking)". That fixed
+            # the real bug it was written for on 2026-12-25 - the second
+            # series silently replacing the first - and left a subtler one:
+            # two independent lineages interleaved in one version history,
+            # so "latest" meant whichever series built last and an audit
+            # decision taken on one sat in the same list as the other's.
+            #
+            # A resolute .deb and a stonking one are different artefacts
+            # from different base images, so they are different projects.
+            # The version is the package version alone, which is what
+            # Dependency-Track orders a lineage by, and isLatest now means
+            # something per series rather than per repository.
+            #
+            # NO parentName, and that is measured rather than preferred.
+            # autoCreate does NOT create a parent: the upload answers 404,
+            # "The parent project could not be found". Nor can this key
+            # create one - the Automation team holds BOM_UPLOAD,
+            # PROJECT_CREATION_UPLOAD and VIEW_PORTFOLIO, and a PUT of a
+            # project answers 403. Grouping the series under a parent
+            # needs the parents provisioned outside CI, which is a separate
+            # decision; see the estate notes for 2026-12-26.
+            project="${name} (${which})"
+            echo "uploading $project $version from $f"
             # --form-string for every value that is not a file: one
             # beginning with @ or < would be read as a filename.
             out="$(curl -fsS --max-time 180 -X POST "${DT_URL}/api/v1/bom" \
               -H "X-Api-Key: ${DT_API_KEY}" \
               -F "bom=@${f}" \
-              --form-string "projectName=${name}" \
+              --form-string "projectName=${project}" \
               --form-string "projectVersion=${version}" \
+              --form-string "isLatest=true" \
               --form-string "autoCreate=true")" || {
-                echo "::error::upload failed for $version"; rc=1; continue; }
+                echo "::error::upload failed for $project $version"
+                rc=1; continue; }
             token="$(printf '%s' "$out" \
               | grep -oE '"token"[[:space:]]*:[[:space:]]*"[^"]+"' \
               | sed -E 's/.*"([^"]+)"$/\1/')"
             if [ -z "$token" ]; then
-              echo "::error::no token in the response for $version"
+              echo "::error::no token in the response for $project"
               rc=1; continue
             fi
             echo "  accepted as $token"
