@@ -86,8 +86,10 @@ jobs:
     # and an authorized integration answers with write:package.
     enable-openid-connect: true
     # The target series' own image, so the build sees that series' toolchain
-    # and library versions. These images carry no node, so the checkout is
-    # plain git rather than actions/checkout.
+    # and library versions. The checkout is plain git rather than
+    # actions/checkout, so the build fetches no action from outside the
+    # estate. The image does carry node -- forgejo_runner_ci_image_packages
+    # installs it -- so that is a choice and not a limit.
     container:
       image: ubuntu:${{ matrix.release }}
     env:
