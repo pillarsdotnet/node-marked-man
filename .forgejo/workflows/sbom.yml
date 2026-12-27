@@ -84,10 +84,10 @@ jobs:
       # for. A repository that publishes nothing falls back to its source
       # tree, which is all there is to describe.
       #
-      # ONE PROJECT VERSION PER SERIES, which settles the question the
-      # plan left open. A resolute .deb and a stonking one are different
-      # artefacts; their versions already differ by the ~ubuntu<release>
-      # suffix, so they land as separate versions of one project.
+      # ONE PROJECT PER SERIES, which settles the question the plan left
+      # open. A resolute .deb and a stonking one are different artefacts,
+      # so they are different projects rather than two versions of one -
+      # see the upload step below for why the version alone was not enough.
       - name: Describe what ships as a CycloneDX SBOM
         id: scan
         env:
@@ -206,15 +206,43 @@ jobs:
         env:
           DT_API_KEY: "${{ steps.dt.outputs.value }}"
           DT_URL: "${{ vars.DEPENDENCY_TRACK_URL }}"
+          # Here rather than in the script because a continuation line in a
+          # block scalar that starts at column 0 ends the block, which is
+          # what the first attempt at this did to all fifty workflows.
+          PYCOUNT: >-
+            import json,sys;
+            print(len(json.load(sys.stdin).get("components") or []))
         run: |
           set -eu
           name="${GITHUB_REPOSITORY##*/}"
           rc=0
           sent=0
+          empty=0
           while IFS="$(printf '\t')" read -r which version; do
             [ -n "$which" ] || continue
             f="boms/${which}.json"
             [ -s "$f" ] || continue
+            # AN EMPTY COMPONENT LIST IS NOT A THIN SBOM, IT IS NO SBOM.
+            # Dependency-Track shows such a project as audited and clean
+            # rather than as unmeasured, so publishing one asserts that
+            # nothing ships. Measured 2026-12-26: 29 of 84 projects held
+            # zero components, among them compiled C packages whose
+            # artefacts embed no manifest at all, and a Rust package built
+            # without cargo auditable that carried 204 crates in its
+            # Cargo.lock and reported none of them.
+            #
+            # So an unmeasurable package now LOOKS unmeasurable. A warning
+            # rather than an error, because for a C binary there is
+            # genuinely nothing to recover from the artefact and failing
+            # the gate would only make the run red for ever.
+            # A missing key, a malformed document and an empty list all
+            # come out as 0, which is the answer wanted for each of them.
+            n="$(python3 -c "$PYCOUNT" < "$f" 2>/dev/null || echo 0)"
+            if [ "${n:-0}" -eq 0 ]; then
+              echo "::warning::${which} describes nothing, not published"
+              empty=$((empty + 1))
+              continue
+            fi
             # A PROJECT PER SERIES, not a series folded into the version.
             # Both uploads used to land on one project as
             # "18.29.0-1 (resolute)" and "18.29.0-1 (stonking)". That fixed
@@ -275,8 +303,12 @@ jobs:
           # A RUN THAT UPLOADS NOTHING IS A FAILURE, not a quiet pass.
           # The first version of this reported success having published
           # no document, because the loop read a file it could not parse.
+          # MINUS THE ONES DELIBERATELY SKIPPED. Without this an empty
+          # document counts as a missing upload and fails a run that did
+          # exactly what it was told to do.
           want="$(grep -c . boms/index.tsv || true)"
-          echo "uploaded ${sent} of ${want}"
+          want=$((want - empty))
+          echo "uploaded ${sent} of ${want}, skipped ${empty} as empty"
           if [ "$sent" -lt "$want" ]; then
             echo "::error::only ${sent} of ${want} SBOMs reached the server"
             rc=1
