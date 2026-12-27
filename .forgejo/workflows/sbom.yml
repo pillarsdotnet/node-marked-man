@@ -111,9 +111,31 @@ jobs:
 
           mkdir -p boms
           for series in $SERIES; do
-            idx="$(curl -fsS --max-time 60 \
-              "${REGISTRY}/dists/${series}/main/binary-amd64/Packages" \
-              2>/dev/null || true)"
+            # BOTH INDICES, and this is the whole reason fourteen
+            # repositories described their source tree instead of their
+            # package. binary-amd64 lists only architecture-specific
+            # packages; every "Architecture: all" package - which is most
+            # of the Python and Node packaging here - appears in
+            # binary-all and nowhere else. So the lookup found nothing,
+            # fell back to the source tree, and a packaging repository's
+            # source tree holds debian/ and nothing a scanner can read.
+            #
+            # Measured 2026-12-26 on stonking: 195 stanzas in
+            # binary-amd64, 98 in binary-all, and none of platformio,
+            # claude-code, node-braces or python-ajsonrpc in the former.
+            #
+            # Joined with a BLANK LINE between them because the awk below
+            # reads stanza-per-record with RS="", so the separator is what
+            # makes the second index parse at all rather than merging its
+            # first stanza into the last of the first.
+            idx=""
+            for arch in amd64 all; do
+              part="$(curl -fsS --max-time 60 \
+                "${REGISTRY}/dists/${series}/main/binary-${arch}/Packages" \
+                2>/dev/null || true)"
+              [ -n "$part" ] || continue
+              idx="$(printf '%s\n\n%s' "$idx" "$part")"
+            done
             [ -n "$idx" ] || continue
 
             # Stanza-per-record. Source may carry a version in parens,
