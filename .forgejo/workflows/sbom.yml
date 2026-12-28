@@ -228,6 +228,10 @@ jobs:
         env:
           DT_API_KEY: "${{ steps.dt.outputs.value }}"
           DT_URL: "${{ vars.DEPENDENCY_TRACK_URL }}"
+          # The generic registry that keeps the document itself. See the
+          # upload at the end of the loop for why it is kept at all.
+          SBOM_REGISTRY: https://forgejo.bobbalisa.org/api/packages/pillarsdotnet/generic
+          REGISTRY_USER: pillarsdotnet
           # Here rather than in the script because a continuation line in a
           # block scalar that starts at column 0 ends the block, which is
           # what the first attempt at this did to all fifty workflows.
@@ -237,6 +241,19 @@ jobs:
         run: |
           set -eu
           name="${GITHUB_REPOSITORY##*/}"
+          # Mint a forge id token per upload, exactly as registry-upload
+          # does: the actions-package-publish integration matches on the
+          # sub claim, so the job's own identity carries write:package and
+          # no stored secret is involved. It accepts refs/heads/main only,
+          # which is the single branch this workflow runs on.
+          registry_token() {
+            curl -sS --fail-with-body \
+              -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=${REGISTRY_AUDIENCE:-u:1:c757c004-4d6d-4a8f-a231-fdcc8b49114c}" \
+              | sed -n 's/.*"value":"\([^"]*\)".*/\1/p' | grep . || {
+                echo "FATAL: the forge returned no id token" >&2
+                return 1; }
+          }
           rc=0
           sent=0
           empty=0
@@ -320,6 +337,38 @@ jobs:
               esac
               sleep 3
             done
+
+            # KEEP THE DOCUMENT, NOT ONLY ITS PARSED CONTENTS. Until
+            # 2026-12-27 this loop uploaded to Dependency-Track and let the
+            # working directory go, so every SBOM this estate had ever
+            # produced existed in exactly one place: inside one service's
+            # database, which no backup covers and which stores parsed
+            # components rather than the documents it was given. Losing
+            # that service lost the lot, and re-scanning what actually
+            # shipped was impossible. The generic registry now holds the
+            # document, keyed by package version, beside the .deb it
+            # describes.
+            #
+            # THE VERSION IS SANITISED because a Debian version is not a
+            # legal generic package version: epochs carry ":" and Ubuntu
+            # backports carry "~", neither of which the generic registry
+            # accepts. Both become "_". The untouched version stays in the
+            # document, so nothing is lost; this string is a key, not a
+            # claim about what was built.
+            #
+            # A 409 means this exact file is already stored, which a re-run
+            # after a partial upload produces. Not an error.
+            sv="$(printf '%s' "$version" | tr ':~' '__')"
+            dest="${SBOM_REGISTRY}/sbom-${name}/${sv}/${which}.cdx.json"
+            code="$(curl -sS -o /dev/null -w '%{http_code}' \
+                    -u "${REGISTRY_USER}:$(registry_token)" \
+                    --upload-file "$f" "$dest")" || code=000
+            case "$code" in
+              20*) echo "  stored as sbom-${name}/${sv}/${which}.cdx.json" ;;
+              409) echo "  already stored: sbom-${name}/${sv}" ;;
+              *)   echo "::error::storing sbom-${name}/${sv} failed, HTTP $code"
+                   rc=1 ;;
+            esac
           done < boms/index.tsv
 
           # A RUN THAT UPLOADS NOTHING IS A FAILURE, not a quiet pass.
