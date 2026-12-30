@@ -18,6 +18,20 @@
 # content: trimming a context line breaks the patch it is in.
 exclude: ^debian/
 
+# Install both hook types, so the commitlint hook below is actually wired.
+# Without this, "pre-commit install" writes only .git/hooks/pre-commit and a
+# commit-msg hook that exists in this file never runs on this machine.
+default_install_hook_types:
+  - pre-commit
+  - commit-msg
+
+# EVERY OTHER HOOK WOULD RUN TWICE PER COMMIT WITHOUT THIS. A hook that
+# declares no stages runs in every installed stage, so once commit-msg is
+# installed above, the whole set would run again against the message.
+# commitlint sets stages: [commit-msg] explicitly and is unaffected.
+default_stages:
+  - pre-commit
+
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     # Pinned by COMMIT, not by the tag v6.0.0, which is what that tag
